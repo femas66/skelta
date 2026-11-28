@@ -1,65 +1,110 @@
 # Skelta
 
-Skelta is a lightning-fast, zero-bloat CLI tool built in Rust that flattens your entire project directory into a single, highly compressed context file (Markdown or JSON). It strips out raw internal logic (function/method bodies) and leaves behind only the structural blueprint (signatures, imports, and docstrings). 
+Skelta is a fast, security-hardened CLI tool and Rust library that flattens a codebase into a compact structural blueprint (`agent-md`, `agent-json`, `agent-xml`, or `tree-only`). It strips implementation bodies and extracts imports, hierarchical signatures, line numbers, optional docstrings, and a local dependency graph so AI coding agents can navigate large repositories using far fewer tokens.
 
-It is specifically designed for **AI Coding Agents** (like Anthropic Computer Use, OpenClaw, etc.) to understand massive codebases instantly, reducing context token consumption by up to 95%.
+## Why Skelta?
 
-## Why use Skelta?
-- **Massive Token Savings:** Stop feeding AI agents 10,000 lines of implementation details when they only need to know how components interact. Skelta gives the AI the macro-architecture without the noise.
-- **Universal AST Parsing:** Powered by `tree-sitter`, Skelta performs true syntactic analysis (starting natively with Rust) to cleanly extract structural blueprints without regex hacks.
-- **Asynchronous Parallel Speed:** Built on top of `tokio`, Skelta dispatches file parsing across all available CPU cores concurrently while strictly managing memory limits via backpressure semaphores.
-- **`.gitignore` Native:** Automatically respects your `.gitignore` rules (powered by the `ignore` crate) so `node_modules` and `target` directories never bloat your blueprint.
-- **Smart Caching:** Avoids parsing unchanged files by maintaining a local `.skelta_cache.json` utilizing file modification metadata and SHA-256 integrity hashing.
-- **Focus Window Scope Control:** Restricts detailed extraction to a specific target file or folder, generating a shallow skeleton for the rest of the codebase to save tokens.
+- **Body-Stripped Structural Blueprints:** Retains module imports, type/class/trait hierarchies, function/method signatures, line numbers, and optional docstrings while stripping function bodies and secret constant literals.
+- **AST + Structural Parsing:** Uses `tree-sitter` for Rust, Python, Go, and JavaScript (with an iterative, depth-bounded traversal that prevents stack overflows), plus a brace- and comment-aware structural extractor for TypeScript/TSX and C-style/scripting languages.
+- **Parallel Speed:** Combines `ignore`'s multi-threaded directory walker with `rayon` work-stealing parallelism across CPU cores.
+- **Safe External Caching:** Stores versioned, atomically written caches outside the scanned directory (in your OS user cache directory) using nanosecond mtime + size + SHA-256 verification—immune to repo-planted symlink overwrites and cache poisoning.
+- **Accurate `.gitignore` & Focus Control:** Respects `.gitignore`, `.ignore`, and `.skeltaignore` even outside `.git` repositories, and supports `--focus` (component-safe path matching) with `--depth-outside`.
+- **Injection-Hardened Output:** Escapes untrusted filenames/symbols, uses dynamic Markdown fences, normalizes paths relative to the scan root, and labels extracted blocks as untrusted repository data.
 
-## How it works
-1. **Discovery:** Traverses directories asynchronously, filtering out ignored files and non-coding file extensions. It applies the "Focus Window" filter to skip deep traversals outside the target.
-2. **Smart Caching Check:** Before reading, it verifies the file modification timestamp against `.skelta_cache.json`. If changed, it falls back to checking the SHA-256 hash. If unchanged, it skips parsing entirely and loads cached signatures.
-3. **Parallel AST Parsing:** For modified or focused files, it dispatches syntax tree extraction to the `tokio` thread pool. `tree-sitter` analyzes the structure to identify classes, structs, and methods.
-4. **Abstraction (Flattener):** Strips out *all* internal function logic completely. Only exact method/function signatures are retained in the final output format.
+## Language Support
 
-## Prerequisites
-- [Rust](https://rustup.rs/) (cargo) installed on your system.
+| Category | Languages | Parser |
+|---|---|---|
+| **Full AST (`tree-sitter`)** | Rust (`.rs`), Python (`.py`, `.pyi`), Go (`.go`), JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`) | Native `tree-sitter` grammar (iterative cursor) |
+| **Structural Scanner** | TypeScript / TSX (`.ts`, `.mts`, `.cts`, `.tsx`), Java, C, C++, C#, PHP, Swift, Kotlin, Scala, Dart, Zig, Ruby, Lua, Shell, PowerShell | Brace-, comment-, and string-aware structural extractor |
 
 ## Installation
-Clone the repository and install it globally using `cargo`:
 
+### Prerequisites
+- [Rust](https://rustup.rs/) (MSRV `1.88+`)
+
+### Build from Source
 ```bash
 git clone https://github.com/femas66/skelta.git
 cd skelta
 cargo install --path .
 ```
 
-*Alternatively, you can just run it directly from the source directory using `cargo run --release`.*
-
 ## Output Formats
-- **`agent-md` (Default):** Hyper-dense Markdown optimized for LLM reading.
-- **`agent-json`:** Structured JSON format for API-based AI systems.
-- **`tree-only`:** Minimalist directory and file structure tree.
+
+- **`agent-md` (Default):** Compact Markdown with fenced code blocks per file, hierarchical `impl`/`class` methods, line numbers, optional Mermaid dependency graph, and diagnostics.
+- **`agent-json`:** Versioned JSON (`schema_version: 2`) with structured symbols, dependency edges, diagnostics, and scan stats.
+- **`agent-xml`:** XML tags (`<skelta_blueprint>`, `<file>`, `<symbol>`) suited for long-context LLM prompts.
+- **`tree-only`:** Deterministic, box-drawn directory tree (`├──`, `└──`, `│`).
+
+### Example Output (`agent-md`)
+
+````markdown
+<!-- skelta v0.2.0 | root: my-app | files: 2 (focused: 2) | bodies stripped. ... -->
+
+# Project Blueprint: my-app
+
+- **Files:** 2 total (2 focused, 0 out-of-focus) | **Symbols:** 3 | **Local Edges:** 1
+
+## Structural Blueprint
+
+### src/user_service.rs
+```rust
+/// Service docs
+pub fn create_user()  // L2
+```
+````
 
 ## Usage
 
-Run `skelta` with a target directory (defaults to current directory if omitted). By default, the output is printed to `stdout`, making it easy to pipe to other tools.
-
 ```bash
-# Basic usage (Outputs to stdout using agent-md)
+# Basic blueprint to stdout (agent-md)
 skelta ./my-project
 
-# Specific output format and saving to file
-skelta ./backend --format agent-json --out blueprint.json
+# Save structured JSON with docstrings and scan stats
+skelta ./backend -f agent-json --with-docs --stats -o blueprint.json
 
-# Just print the file tree
-skelta ./src --format tree-only
+# Public API surface only for Rust and TypeScript files
+skelta . --public-only --lang rust,ts
 
-# Exclude specific patterns
-skelta ./src --exclude "*.md"
+# Focus on a module with shallow outside tree
+skelta . --focus src/auth --depth-outside 1
 
-# Focus on a specific directory or file (full detail), and limit outside depth to 1
-skelta ./src --focus ./src/auth --depth-outside 1
+# Deterministic directory tree
+skelta . -f tree-only
 
-# View all commands and flags
+# View all options
 skelta --help
 ```
+
+## Key CLI Options
+
+| Flag | Default | Description |
+|---|---|---|
+| `-f, --format` | `agent-md` | `agent-md`, `agent-json`, `agent-xml`, or `tree-only` |
+| `-o, --out <PATH>` | stdout | Write output atomically to a file |
+| `-e, --exclude <GLOB>` | — | Exclude glob patterns (fails closed on invalid pattern) |
+| `-i, --include <GLOB>` | — | Include only files matching glob patterns |
+| `--focus <PATH>` | — | Full detail inside path; out-of-focus files listed concisely |
+| `--depth-outside <N>` | `2` | Max directory depth outside `--focus` |
+| `--lang <LIST>` | all | Comma-separated language filter (e.g. `rust,ts,python`) |
+| `--max-file-size <SIZE>` | `1M` | Skip files larger than size (`512K`, `1M`, `2097152`) |
+| `--with-docs` | `false` | Include one-line docstring summaries |
+| `--public-only` | `false` | Emit only public / exported symbols |
+| `--no-line-numbers` | `false` | Omit `// L<n>` line numbers in text outputs |
+| `--no-cache` | `false` | Disable external cache read/write |
+| `--cache-dir <DIR>` | OS cache dir | Override external cache directory |
+| `--clear-cache` | `false` | Remove cached data for target root and exit |
+| `--strict` | `false` | Exit non-zero if any file fails to read or parse |
+| `--stats` | `false` | Print file counts, cache hits, byte reduction, and timing to stderr |
+
+Project defaults can also be placed in an optional `.skelta.json` at the scan root (CLI flags take precedence).
+
+## Caching & Security Notes
+
+- Cache files are stored outside your repository (e.g. `~/.cache/skelta/` on Linux, `~/Library/Caches/skelta/` on macOS), keyed by a hash of the canonical project root and invalidated automatically on version/schema upgrades.
+- Symlinked cache targets, oversized files, binary files, and minified bundles are safely skipped or rejected.
+- Extracted output originates from repository source files. Treat extracted symbol text and file paths as untrusted input when passing blueprints to autonomous agents.
 
 ## License
 
