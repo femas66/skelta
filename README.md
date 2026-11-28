@@ -11,6 +11,25 @@ Skelta is a fast, security-hardened CLI tool and Rust library that flattens a co
 - **Accurate `.gitignore` & Focus Control:** Respects `.gitignore`, `.ignore`, and `.skeltaignore` even outside `.git` repositories, and supports `--focus` (component-safe path matching) with `--depth-outside`.
 - **Injection-Hardened Output:** Escapes untrusted filenames/symbols, uses dynamic Markdown fences, normalizes paths relative to the scan root, and labels extracted blocks as untrusted repository data.
 
+## How it works?
+
+Think of Skelta as a **code X-ray** for AI tools. Instead of reading every line inside your functions, it extracts only the skeleton of your codebase in five simple steps:
+
+```mermaid
+flowchart LR
+    A["1. Discover Files\n(.gitignore & --focus)"] --> B{"2. Check Cache\n(mtime + size + SHA-256)"}
+    B -->|Cache Hit| E["5. Render Output\n(MD / JSON / XML / Tree)"]
+    B -->|Cache Miss| C["3. Parse & Strip Bodies\n(tree-sitter / Scanner)"]
+    C --> D["4. Resolve Local Graph\n(Imports & Modules)"]
+    D --> E
+```
+
+1. **Discover Files:** Skelta walks your project folder in parallel, automatically skipping ignored paths (`.gitignore`, `.ignore`, `.skeltaignore`), oversized files, binary files, and minified bundles. If `--focus` is set, only files inside the focused path are queued for full extraction.
+2. **Check External Cache:** Before parsing a file, Skelta checks an external cache stored in your OS cache directory. If the file's nanosecond timestamp, size, or SHA-256 hash has not changed since the last run, it reuses the saved skeleton.
+3. **Parse & Strip Bodies:** For new or modified files, `tree-sitter` (or the structural scanner) extracts imports, classes, structs, traits, function signatures, line numbers, and optional docstrings—while throwing away function bodies and secret constant values.
+4. **Resolve Local Graph:** Skelta matches imports and module declarations (`use crate::...`, `./auth`, Python relative imports, Go packages) to build a clean local dependency graph between files in your project.
+5. **Render Output:** Everything is sanitized against Markdown/XML/Mermaid injection and streamed out as `agent-md`, `agent-json`, `agent-xml`, or `tree-only`.
+
 ## Language Support
 
 | Category | Languages | Parser |
