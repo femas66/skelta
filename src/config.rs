@@ -4,6 +4,7 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_MAX_FILE_SIZE: u64 = 1024 * 1024; // 1 MiB
+pub const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024; // 64 KiB cap for repo-local .skelta.json
 
 /// Optional repository-level config stored in `.skelta.json`.
 #[derive(Debug, Default, Deserialize)]
@@ -75,15 +76,12 @@ impl ScanConfig {
             cli.lang.clone()
         };
 
-        let size_str = if cli.max_file_size == "1M" {
-            file_cfg
-                .max_file_size
-                .as_deref()
-                .unwrap_or(&cli.max_file_size)
-        } else {
-            &cli.max_file_size
+        let cli_max = parse_byte_size(&cli.max_file_size)?;
+        let max_file_size = match file_cfg.max_file_size.as_deref() {
+            // Repo-local .skelta.json may only tighten (lower) the CLI limit, never raise it.
+            Some(cfg_str) => parse_byte_size(cfg_str)?.min(cli_max),
+            None => cli_max,
         };
-        let max_file_size = parse_byte_size(size_str)?;
 
         Ok(Self {
             root: cli.path.clone(),
@@ -116,6 +114,12 @@ fn load_file_config(path: &Path) -> Result<FileConfig, SkeltaError> {
     // Never follow symlinks when loading repo-local config.
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Ok(FileConfig::default());
+    }
+    if meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(SkeltaError::InvalidConfig(format!(
+            "config file '{}' exceeds {MAX_CONFIG_FILE_BYTES} bytes limit",
+            path.display()
+        )));
     }
     let content = std::fs::read_to_string(path)?;
     serde_json::from_str(&content).map_err(|e| {

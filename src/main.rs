@@ -37,32 +37,26 @@ fn run() -> Result<()> {
     let config = ScanConfig::from_cli(&cli)?;
     let blueprint = skelta::scan(&config)?;
 
-    let mut buffer = Vec::with_capacity(8192);
-    render_blueprint(
-        &blueprint,
-        cli.format,
-        RenderOptions {
-            line_numbers: config.line_numbers,
-        },
-        &mut buffer,
-    )
-    .context("Failed to render blueprint")?;
+    let render_opts = RenderOptions {
+        line_numbers: config.line_numbers,
+    };
 
-    let output_bytes = buffer.len() as u64;
-
-    if let Some(out_path) = &cli.out {
-        write_file_atomic(out_path, &buffer)
-            .with_context(|| format!("Failed to write output file '{}'", out_path.display()))?;
+    let output_bytes = if let Some(out_path) = &cli.out {
+        write_blueprint_atomic(out_path, &blueprint, cli.format, render_opts)
+            .with_context(|| format!("Failed to write output file '{}'", out_path.display()))?
     } else {
         let stdout = io::stdout();
-        let mut handle = BufWriter::new(stdout.lock());
-        if let Err(err) = handle.write_all(&buffer).and_then(|()| handle.flush()) {
+        let mut writer = CountingWriter::new(BufWriter::new(stdout.lock()));
+        let res = render_blueprint(&blueprint, cli.format, render_opts, &mut writer)
+            .and_then(|()| writer.flush());
+        if let Err(err) = res {
             if err.kind() == io::ErrorKind::BrokenPipe {
                 return Ok(());
             }
             return Err(err).context("Failed to write to stdout");
         }
-    }
+        writer.bytes_written
+    };
 
     if !cli.quiet {
         for diag in &blueprint.diagnostics {
@@ -102,16 +96,59 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+struct CountingWriter<W> {
+    inner: W,
+    bytes_written: u64,
+}
+
+impl<W> CountingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            bytes_written: 0,
+        }
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes_written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_blueprint_atomic(
+    path: &Path,
+    blueprint: &skelta::model::Blueprint,
+    format: skelta::cli::Format,
+    opts: RenderOptions,
+) -> Result<u64> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!(
+            "refusing to overwrite symlinked output path '{}'",
+            path.display()
+        );
+    }
+
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
 
-    let mut tmp = NamedTempFile::new_in(parent)?;
-    tmp.write_all(bytes)?;
-    tmp.flush()?;
+    let tmp = NamedTempFile::new_in(parent)?;
+    let mut writer = CountingWriter::new(BufWriter::new(tmp));
+    render_blueprint(blueprint, format, opts, &mut writer)?;
+    writer.flush()?;
+    let bytes_written = writer.bytes_written;
+    let tmp = writer.inner.into_inner().map_err(|e| e.into_error())?;
     tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    Ok(bytes_written)
 }

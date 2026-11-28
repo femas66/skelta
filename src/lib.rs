@@ -98,8 +98,7 @@ pub fn scan(config: &ScanConfig) -> Result<Blueprint, SkeltaError> {
         process_all()
     };
 
-    let mut files: BTreeMap<String, FileBlueprint> = BTreeMap::new();
-    let mut graph_files: BTreeMap<String, FileBlueprint> = BTreeMap::new();
+    let mut files_by_rel: BTreeMap<String, FileBlueprint> = BTreeMap::new();
     let mut seen_rel_paths: HashSet<String> = HashSet::new();
     let mut stats = BlueprintStats::default();
 
@@ -113,6 +112,10 @@ pub fn scan(config: &ScanConfig) -> Result<Blueprint, SkeltaError> {
         seen_rel_paths.insert(item.rel_path.clone());
         if let Some(entry) = item.new_cache {
             cache_file.entries.insert(item.rel_path.clone(), entry);
+        }
+
+        if !config.with_docs {
+            strip_docs(&mut item.file.symbols);
         }
 
         if config.public_only {
@@ -134,14 +137,16 @@ pub fn scan(config: &ScanConfig) -> Result<Blueprint, SkeltaError> {
         stats.total_symbols += count_symbols(&item.file.symbols);
         stats.total_dependencies += item.file.dependencies.len();
 
-        graph_files.insert(item.rel_path.clone(), item.file.clone());
-        let display_key = item.file.path.clone();
-        files.insert(display_key, item.file);
+        files_by_rel.insert(item.rel_path, item.file);
     }
 
     if let Some(path) = &cache_path {
-        // Prune deleted files from cache on full (non-focused) scans.
-        if config.focus.is_none() && config.include.is_empty() && config.languages.is_empty() {
+        // Prune deleted files from cache only on unfiltered full scans.
+        if config.focus.is_none()
+            && config.include.is_empty()
+            && config.exclude.is_empty()
+            && config.languages.is_empty()
+        {
             cache_file.entries.retain(|k, _| seen_rel_paths.contains(k));
         }
         if let Err(err) = save_cache_atomic(path, &cache_file) {
@@ -152,17 +157,22 @@ pub fn scan(config: &ScanConfig) -> Result<Blueprint, SkeltaError> {
         }
     }
 
-    let raw_edges = build_dependency_graph(&graph_files, &discovery.root_canon);
-    let dependency_graph = if config.absolute_paths {
-        raw_edges
+    let raw_edges = build_dependency_graph(&files_by_rel, &discovery.root_canon);
+    let (files, dependency_graph) = if config.absolute_paths {
+        let edges = raw_edges
             .into_iter()
             .map(|e| crate::model::DependencyEdge {
-                from: graph_files.get(&e.from).map_or(e.from, |f| f.path.clone()),
-                to: graph_files.get(&e.to).map_or(e.to, |f| f.path.clone()),
+                from: files_by_rel.get(&e.from).map_or(e.from, |f| f.path.clone()),
+                to: files_by_rel.get(&e.to).map_or(e.to, |f| f.path.clone()),
             })
-            .collect()
+            .collect();
+        let abs_files = files_by_rel
+            .into_values()
+            .map(|fb| (fb.path.clone(), fb))
+            .collect();
+        (abs_files, edges)
     } else {
-        raw_edges
+        (files_by_rel, raw_edges)
     };
 
     stats.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -269,13 +279,9 @@ fn process_discovered(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
 
-    // Note: cache entries include docs only if extracted with docs; if `with_docs` is set and
-    // any cached symbol lacks docs we could still trust same-version cache only if matching mode.
-    // To keep cache sound across `--with-docs` toggles, check cache hit only when `!with_docs`
-    // or verify cache entry was populated consistently; simplest safe rule: include with_docs in check
-    // by only hitting fast-path when !with_docs or when entry has matching metadata.
+    // Cache always stores symbols with docstrings populated (`CACHE_SCHEMA_VERSION = 3`).
+    // Callers that do not request `--with-docs` strip docs in memory after cache retrieval.
     if !no_cache
-        && !with_docs
         && let Some(entry) = cache.get(&df.rel_path)
         && entry.modified_ns == modified_ns
         && modified_ns > 0
@@ -347,7 +353,6 @@ fn process_discovered(
     };
 
     if !no_cache
-        && !with_docs
         && !hash.is_empty()
         && let Some(entry) = cache.get(&df.rel_path)
         && entry.sha256 == hash
@@ -372,8 +377,9 @@ fn process_discovered(
         };
     }
 
-    let extracted = extract_file(&df.rel_path, df.lang.id, &bytes, with_docs);
-    let new_cache = if !no_cache && !with_docs {
+    // Always extract docs when caching is active so the cache serves both default and --with-docs runs.
+    let extracted = extract_file(&df.rel_path, df.lang.id, &bytes, !no_cache || with_docs);
+    let new_cache = if !no_cache {
         Some(CacheEntry {
             sha256: hash,
             modified_ns,
@@ -400,6 +406,13 @@ fn process_discovered(
         new_cache,
         diagnostics: extracted.diagnostics,
         skipped: false,
+    }
+}
+
+fn strip_docs(symbols: &mut [Symbol]) {
+    for sym in symbols {
+        sym.doc = None;
+        strip_docs(&mut sym.children);
     }
 }
 

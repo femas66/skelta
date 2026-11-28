@@ -2,12 +2,17 @@ use crate::diagnostics::Diagnostic;
 use crate::lang::{LanguageId, tree_sitter_language};
 use crate::model::{Symbol, SymbolKind, Visibility};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use tree_sitter::{Node, Parser, TreeCursor};
 
 pub const MAX_AST_DEPTH: usize = 512;
 pub const MAX_SIGNATURE_LEN: usize = 400;
 pub const MAX_DEP_LEN: usize = 300;
 pub const MAX_DOC_LEN: usize = 160;
+
+thread_local! {
+    static THREAD_PARSER: RefCell<Parser> = RefCell::new(Parser::new());
+}
 
 /// Output of parsing a single file.
 #[derive(Debug, Default)]
@@ -27,22 +32,32 @@ pub fn extract_file(
     let mut out = ExtractedFile::default();
 
     if let Some(ts_lang) = tree_sitter_language(lang) {
-        let mut parser = Parser::new();
-        if let Err(err) = parser.set_language(&ts_lang) {
-            out.diagnostics.push(Diagnostic::error(
-                Some(rel_path.to_string()),
-                format!("tree-sitter ABI error: {err}"),
-            ));
-            return out;
+        let parse_res = THREAD_PARSER.with(|cell| {
+            let mut parser = cell.borrow_mut();
+            parser
+                .set_language(&ts_lang)
+                .map(|()| parser.parse(bytes, None))
+        });
+
+        match parse_res {
+            Err(err) => {
+                out.diagnostics.push(Diagnostic::error(
+                    Some(rel_path.to_string()),
+                    format!("tree-sitter ABI error: {err}"),
+                ));
+                return out;
+            }
+            Ok(Some(tree)) => {
+                extract_with_cursor(rel_path, lang, bytes, tree.walk(), with_docs, &mut out);
+                return out;
+            }
+            Ok(None) => {
+                out.diagnostics.push(Diagnostic::warning(
+                    Some(rel_path.to_string()),
+                    "tree-sitter failed to parse file; using structural fallback",
+                ));
+            }
         }
-        if let Some(tree) = parser.parse(bytes, None) {
-            extract_with_cursor(rel_path, lang, bytes, tree.walk(), with_docs, &mut out);
-            return out;
-        }
-        out.diagnostics.push(Diagnostic::warning(
-            Some(rel_path.to_string()),
-            "tree-sitter failed to parse file; using structural fallback",
-        ));
     }
 
     let text = String::from_utf8_lossy(bytes);
@@ -282,9 +297,12 @@ fn handle_rust_node(
         }
         "struct_item" | "enum_item" | "union_item" => {
             let name = child_text(node, "name", bytes).unwrap_or_default();
-            if let Some(sig) =
-                slice_clean(bytes, node.start_byte(), node.end_byte(), MAX_SIGNATURE_LEN)
-            {
+            if let Some(sig) = slice_without_line_comments(
+                bytes,
+                node.start_byte(),
+                node.end_byte(),
+                MAX_SIGNATURE_LEN,
+            ) {
                 let vis = rust_visibility(&sig);
                 let doc = with_docs
                     .then(|| collect_preceding_doc(node, bytes))
@@ -1007,7 +1025,9 @@ fn extract_structural_fallback(
                 if !is_ts || !stmt.starts_with("export ") || stmt.contains(" from ") {
                     out.dependencies.push(truncate_clean(&stmt, MAX_DEP_LEN));
                     pending_doc = None;
-                    brace_depth = update_brace_depth(brace_depth, trimmed);
+                    for line in &lines[i..=j] {
+                        brace_depth = update_brace_depth(brace_depth, line);
+                    }
                     i = j + 1;
                     continue;
                 }
@@ -1130,24 +1150,14 @@ fn parse_c_or_ts_declaration(
     }
 
     let trimmed = header.trim();
-    let vis = if trimmed.starts_with("export ")
+    let vis = if trimmed.starts_with("private ") || trimmed.starts_with("protected ") {
+        Visibility::Private
+    } else if trimmed.starts_with("export ")
         || trimmed.starts_with("public ")
         || trimmed.starts_with("pub ")
-        || !in_container
-            && !trimmed.starts_with("private ")
-            && !trimmed.starts_with("protected ")
-            && !trimmed.starts_with("static ")
+        || (!is_ts && !in_container && !trimmed.starts_with("static "))
     {
-        if trimmed.starts_with("private ") || trimmed.starts_with("protected ") {
-            Visibility::Private
-        } else if trimmed.starts_with("export ")
-            || trimmed.starts_with("public ")
-            || trimmed.starts_with("pub ")
-        {
-            Visibility::Public
-        } else {
-            Visibility::Private
-        }
+        Visibility::Public
     } else {
         Visibility::Private
     };
@@ -1282,14 +1292,12 @@ fn looks_like_typed_signature(trimmed: &str, in_container: bool) -> bool {
 }
 
 fn find_body_start(s: &str) -> Option<usize> {
-    let arrow = s.find("=>");
-    let brace = s.find('{');
-    match (arrow, brace) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+    if let Some(brace) = s.find('{') {
+        return Some(brace);
     }
+    // For expression-bodied arrow functions (`const f: (a: T) => U = (a) => a + 1`),
+    // locate `=>` after the assignment `=`, or the last `=>`.
+    s.rfind("=>")
 }
 
 fn extract_decl_name(sig: &str, kind: SymbolKind) -> String {
@@ -1438,6 +1446,55 @@ fn slice_clean(bytes: &[u8], start: usize, end: usize, max_len: usize) -> Option
     } else {
         Some(cleaned)
     }
+}
+
+/// Strip single-line `//` comments (outside string literals) before collapsing onto one line
+/// so an internal comment inside a struct/enum body never comments out subsequent fields.
+fn slice_without_line_comments(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    max_len: usize,
+) -> Option<String> {
+    let raw = slice_raw(bytes, start, end);
+    let mut stripped = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        stripped.push_str(strip_line_comment(line));
+        stripped.push(' ');
+    }
+    let cleaned = truncate_clean(&stripped, max_len);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quote = Some(b);
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
 }
 
 /// Collapse internal newlines/runs of whitespace and cap length safely on char boundaries.
@@ -1679,6 +1736,57 @@ export class AuthService {
             .find(|s| s.kind == SymbolKind::Class && s.name == "AuthService")
             .unwrap();
         assert!(cls.children.iter().any(|m| m.name == "login"));
+    }
+
+    #[test]
+    fn typescript_multiline_import_and_typed_arrow_do_not_break_extraction() {
+        let ts = r#"
+import {
+    Request,
+    Response,
+} from './http';
+
+export const transform: (x: number) => string = (x) => {
+    return String(x);
+};
+
+export function handler(req: Request): Response {
+    return {};
+}
+"#;
+        let res = extract_file(
+            "src/handler.ts",
+            LanguageId::TypeScript,
+            ts.as_bytes(),
+            false,
+        );
+        assert!(
+            res.symbols.iter().any(|s| s.name == "handler"),
+            "symbols missing after multiline import: {:?}",
+            res.symbols
+        );
+        let arrow = res.symbols.iter().find(|s| s.name == "transform").unwrap();
+        assert!(
+            arrow.signature.contains("(x: number) => string"),
+            "arrow type annotation truncated: {}",
+            arrow.signature
+        );
+    }
+
+    #[test]
+    fn rust_struct_strips_inline_comments_before_collapsing() {
+        let rs = r#"
+pub struct Config {
+    // server port comment
+    pub port: u16,
+    pub host: String,
+}
+"#;
+        let res = extract_file("src/config.rs", LanguageId::Rust, rs.as_bytes(), false);
+        let st = res.symbols.iter().find(|s| s.name == "Config").unwrap();
+        assert!(!st.signature.contains("//"));
+        assert!(st.signature.contains("pub port: u16"));
+        assert!(st.signature.contains("pub host: String"));
     }
 
     #[test]

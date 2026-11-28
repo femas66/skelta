@@ -96,63 +96,86 @@ fn resolve_rust_dep(src_path: &str, dep: &str, known: &BTreeSet<&str>) -> Vec<St
         return out;
     };
 
-    // Split multiple paths only by top-level crate/super/self prefixes
     let use_body = use_body.split(" as ").next().unwrap_or(use_body).trim();
-    if let Some(rest) = use_body.strip_prefix("crate::") {
-        let segs: Vec<&str> = rest
-            .split("::")
-            .take_while(|s| !s.starts_with('{') && *s != "*")
-            .collect();
-        for len in (1..=segs.len()).rev() {
-            let prefix = segs[..len].join("/");
-            for cand in [
-                format!("src/{prefix}.rs"),
-                format!("src/{prefix}/mod.rs"),
-                format!("{prefix}.rs"),
-                format!("{prefix}/mod.rs"),
-            ] {
-                if known.contains(cand.as_str()) {
-                    out.push(cand);
-                    return out;
+    for expanded in expand_rust_use_group(use_body) {
+        let expanded = expanded.split(" as ").next().unwrap_or(&expanded).trim();
+        if let Some(rest) = expanded.strip_prefix("crate::") {
+            let segs: Vec<&str> = rest
+                .split("::")
+                .take_while(|s| !s.starts_with('{') && *s != "*" && !s.is_empty())
+                .collect();
+            for len in (1..=segs.len()).rev() {
+                let prefix = segs[..len].join("/");
+                let mut matched = false;
+                for cand in [
+                    format!("src/{prefix}.rs"),
+                    format!("src/{prefix}/mod.rs"),
+                    format!("{prefix}.rs"),
+                    format!("{prefix}/mod.rs"),
+                ] {
+                    if known.contains(cand.as_str()) {
+                        out.push(cand);
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    break;
                 }
             }
-        }
-    } else if let Some(rest) = use_body.strip_prefix("super::") {
-        let parent = parent_dir(&src_dir);
-        let segs: Vec<&str> = rest
-            .split("::")
-            .take_while(|s| !s.starts_with('{') && *s != "*")
-            .collect();
-        if let Some(first) = segs.first() {
-            for cand in [
-                join_rel(&parent, &format!("{first}.rs")),
-                join_rel(&parent, &format!("{first}/mod.rs")),
-            ] {
-                if known.contains(cand.as_str()) {
-                    out.push(cand);
-                    return out;
+        } else if let Some(rest) = expanded.strip_prefix("super::") {
+            let parent = parent_dir(&src_dir);
+            let segs: Vec<&str> = rest
+                .split("::")
+                .take_while(|s| !s.starts_with('{') && *s != "*" && !s.is_empty())
+                .collect();
+            if let Some(first) = segs.first() {
+                for cand in [
+                    join_rel(&parent, &format!("{first}.rs")),
+                    join_rel(&parent, &format!("{first}/mod.rs")),
+                ] {
+                    if known.contains(cand.as_str()) {
+                        out.push(cand);
+                        break;
+                    }
                 }
             }
-        }
-    } else if let Some(rest) = use_body.strip_prefix("self::") {
-        let segs: Vec<&str> = rest
-            .split("::")
-            .take_while(|s| !s.starts_with('{') && *s != "*")
-            .collect();
-        if let Some(first) = segs.first() {
-            for cand in [
-                join_rel(&src_dir, &format!("{first}.rs")),
-                join_rel(&src_dir, &format!("{first}/mod.rs")),
-            ] {
-                if known.contains(cand.as_str()) {
-                    out.push(cand);
-                    return out;
+        } else if let Some(rest) = expanded.strip_prefix("self::") {
+            let segs: Vec<&str> = rest
+                .split("::")
+                .take_while(|s| !s.starts_with('{') && *s != "*" && !s.is_empty())
+                .collect();
+            if let Some(first) = segs.first() {
+                for cand in [
+                    join_rel(&src_dir, &format!("{first}.rs")),
+                    join_rel(&src_dir, &format!("{first}/mod.rs")),
+                ] {
+                    if known.contains(cand.as_str()) {
+                        out.push(cand);
+                        break;
+                    }
                 }
             }
         }
     }
 
     out
+}
+
+fn expand_rust_use_group(use_body: &str) -> Vec<String> {
+    if let (Some(open), Some(close)) = (use_body.find('{'), use_body.rfind('}'))
+        && open < close
+    {
+        let prefix = use_body[..open].trim();
+        let inner = &use_body[open + 1..close];
+        return inner
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "self")
+            .map(|item| format!("{prefix}{item}"))
+            .collect();
+    }
+    vec![use_body.to_string()]
 }
 
 fn resolve_js_dep(src_path: &str, dep: &str, known: &BTreeSet<&str>) -> Vec<String> {
@@ -379,6 +402,36 @@ mod tests {
                 from: "src/app.ts".into(),
                 to: "src/auth/index.ts".into()
             }]
+        );
+    }
+
+    #[test]
+    fn resolves_grouped_rust_use_statements() {
+        let files: BTreeMap<String, FileBlueprint> = [
+            file(
+                "src/lib.rs",
+                "rust",
+                &["use crate::{cache::CacheEntry, model::Symbol};"],
+            ),
+            file("src/cache.rs", "rust", &[]),
+            file("src/model.rs", "rust", &[]),
+        ]
+        .into_iter()
+        .collect();
+
+        let edges = build_dependency_graph(&files, Path::new("."));
+        assert_eq!(
+            edges,
+            vec![
+                DependencyEdge {
+                    from: "src/lib.rs".into(),
+                    to: "src/cache.rs".into()
+                },
+                DependencyEdge {
+                    from: "src/lib.rs".into(),
+                    to: "src/model.rs".into()
+                },
+            ]
         );
     }
 }

@@ -254,3 +254,59 @@ fn json_xml_and_tree_formats_work_end_to_end() {
     assert!(tree_str.contains("└── src/") || tree_str.contains("├── src/"));
     assert!(tree_str.contains("└── user_service.rs"));
 }
+
+#[test]
+fn cache_hits_with_docs_and_skelta_json_cannot_raise_max_file_size() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("proj --> INJECT");
+    let cache_dir = dir.path().join("cache");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("lib.rs"),
+        "/// Doc summary\npub fn documented() {}\n",
+    )
+    .unwrap();
+    // Attempt to raise max_file_size to 100G via repo-local .skelta.json
+    fs::write(root.join(".skelta.json"), r#"{"max_file_size": "100G"}"#).unwrap();
+    fs::write(root.join("big.rs"), "pub fn big() {}\n".repeat(400)).unwrap();
+
+    // First run with --with-docs and --max-file-size 2K: big.rs must still be skipped!
+    let run1 = Command::new(skelta_bin())
+        .arg(&root)
+        .args([
+            "--with-docs",
+            "--max-file-size",
+            "2K",
+            "--stats",
+            "--cache-dir",
+        ])
+        .arg(&cache_dir)
+        .output()
+        .unwrap();
+    assert!(run1.status.success());
+    let stdout1 = String::from_utf8_lossy(&run1.stdout);
+    // Ensure HTML comment in header was not broken by `-->` in root directory name
+    let first_line = stdout1.lines().next().unwrap_or("");
+    assert!(first_line.contains("&#45;&#45;&gt; INJECT"));
+    assert!(!stdout1.contains("pub fn big()"));
+
+    // Second run with --with-docs must hit the cache (cache 1/1 hits)
+    let run2 = Command::new(skelta_bin())
+        .arg(&root)
+        .args([
+            "--with-docs",
+            "--max-file-size",
+            "2K",
+            "--stats",
+            "--cache-dir",
+        ])
+        .arg(&cache_dir)
+        .output()
+        .unwrap();
+    assert!(run2.status.success());
+    let stderr2 = String::from_utf8_lossy(&run2.stderr);
+    assert!(
+        stderr2.contains("cache 1/1 hits"),
+        "expected cache hit with --with-docs, got: {stderr2}"
+    );
+}
